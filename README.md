@@ -22,38 +22,106 @@ This harness treats the human and the AI agent as **a single pair programming pa
 - **Invisible installation:** The harness installs into target repositories under `.harness/` (alongside `AGENTS.md`, `RTK.md`, and `CLAUDE.local.md`) and excludes itself via `.git/info/exclude`, never modifying or polluting tracked Git history.
 - **Business + code context:** Combines a human-guided **Feature Map** (business behavior and verification criteria) with **Graphify** (deterministic code knowledge graph) and a small set of lean skills covering pre-work, in-work (TDD, tracker traceability, evidence), and post-work session audits.
 
-## Usage
+## Getting Started (Install into a Repo)
 
 Requires [Bun](https://bun.sh) (and optionally [`graphify`](#installing-graphify-optional) on `PATH` for deterministic code graphs).
 
+1. **Install the `harness` CLI** *(once per machine)*
+
+   ```bash
+   # Recommended: install directly from GitHub (no local clone required)
+   bun add -g github:deleonn/llm-eval
+
+   # Verify the CLI is on PATH (ensure ~/.bun/bin is in your PATH)
+   harness --version
+   ```
+
+   Or install from a local git clone (for contributors):
+
+   ```bash
+   git clone https://github.com/deleonn/llm-eval.git
+   cd llm-eval && bun install && bun link
+   harness --version
+   ```
+
+2. **Install the harness into your target repo** *(once per repo)*
+
+   ```bash
+   cd /path/to/target-repo
+   harness install --yes
+   # Or pass the path explicitly / accept scanned defaults non-interactively:
+   # harness install /path/to/target-repo --yes
+   ```
+
+   This installs the harness invisibly under `.harness/`, creates `AGENTS.md`, `RTK.md`, `CLAUDE.local.md`, and managed skill symlinks (`.claude/skills/` and `.agents/skills/`), runs Graphify if available, and adds all managed paths to `.git/info/exclude` so Git history stays clean.
+
+3. **Open an agentic session** in that repository
+
+   Start your AI coding agent (Claude Code, pi, opencode, or any Agent Skills–compatible agent) inside the target repository. It automatically loads `AGENTS.md` / `CLAUDE.local.md` and the installed `harness-*` skills.
+
+4. **Run `/harness-onboard`**
+
+   Ask your agent to run `/harness-onboard`. It will walk through initial project setup with you: building the domain glossary, configuring your issue tracker (MCP, CLI, or HTTP/REST), confirming deterministic commands and runtime verification tooling, seeding the initial Feature Map, and running a final `harness doctor` health check.
+
+## Workflow (Working with the Harness)
+
+Once installed and onboarded, every work session follows a repeatable lifecycle:
+
+```text
+/harness-prework  →  [/harness-discovery]  →  /harness-work  →  /harness-verify  →  /harness-close  →  [/harness-audit]
+```
+
+1. **`/harness-prework`** — Pre-work gate before any code changes: verify the Feature Map and Graphify are fresh, and capture business rules (including each AC's declared `[exec]`/`[ui]`/`[both]` evidence type) before implementation starts.
+2. **`/harness-discovery`** *(if needed)* — Engineer–agent orientation glue: explore and explain how any platform feature works from a product perspective with Graphify-verified code anchors. If the feature is not yet in the Feature Map, maps it first (with human validation) following `.harness/docs/feature-map-spec.md`. Can optionally demonstrate live UI/flows using the repo's configured `verification` tooling (and record baseline evidence if requested). Read-only on product code.
+3. **`/harness-work`** — In-work build loop for features, bugs, and refactors: read the issue from the configured tracker, cross-reference the Feature Map and Graphify, align on *what* and *how* with a brief change plan, develop with TDD, and capture interim `AC-<n>`-coupled evidence as it lands. Hands off to `/harness-verify`; never claims completion.
+4. **`/harness-verify`** — Mechanical proof loop: run `harness evidence gate <slug>` **first**, close every failing row (capture, inline visual display + receipt, or explicit block), run the deterministic checks, and surface the rendered matrix to the human. The only path to a completion claim.
+5. **`/harness-close`** — Session close: commit code with human approval, update the Feature Map, capture final evidence at the final HEAD, and render the delivery recap from `harness doctor` and the evidence manifest.
+6. **`/harness-audit`** *(if needed)* — Optional post-work session audit. Not part of the normal flow: run **only** when the session surfaced broken rules, hacks, or recurring mistakes, and **only with explicit human approval**. Encode those failures into deterministic lint/type/test checks and remove bad copies from the codebase.
+
+## CLI Reference
+
+All commands default to the current working directory when `[target-dir]` is omitted. (If you prefer not to run `bun link`, substitute `bun run src/cli.ts` from your `llm-eval` clone.)
+
 ```bash
-# Install dependencies for the harness tool repo
-bun install
+# Install the harness invisibly into a Git repository
+harness install [target-dir] [--yes]
 
-# Install the harness invisibly into any Git repository
-bun run src/cli.ts install /path/to/target-repo
-
-# Non-interactive install accepting scanned defaults
-bun run src/cli.ts install /path/to/target-repo --yes
-
-# Reset managed drift after editing .harness/config.json or templates
-bun run src/cli.ts refresh /path/to/target-repo [--graphify]
+# Reset managed drift after editing .harness/config.json or updating the harness
+harness refresh [target-dir] [--graphify]
 
 # Verify Git invisibility, symlinks, and MANIFEST.json integrity
-bun run src/cli.ts verify /path/to/target-repo
+harness verify [target-dir]
 
-# Audit readiness against INVENTORY.md and the Inverted Pyramid
-bun run src/cli.ts doctor /path/to/target-repo
+# Audit readiness against INVENTORY.md, Inverted Pyramid, and evidence matrix
+harness doctor [target-dir] [--strict]
 
 # Capture acceptance-criterion evidence (tool-written manifest; doctor verifies coupling)
-bun run src/cli.ts evidence capture <feature-slug> AC-2 /path/to/target-repo -- curl -s localhost:4311/api/x
-bun run src/cli.ts evidence capture <feature-slug> AC-4 /path/to/target-repo --script verify-flow.sh --attach shot.png -- ./verify-flow.sh
+harness evidence capture <feature-slug> AC-2 [target-dir] -- curl -s localhost:4311/api/x
+harness evidence capture <feature-slug> AC-4 [target-dir] --script verify-flow.sh --attach shot.png -- ./verify-flow.sh
 # ACs declared [ui]/[both] in the feature file REQUIRE a visual --attach;
-bun run src/cli.ts doctor /path/to/target-repo  # full evidence matrix: AC, declared type, state, freshness
+# inspect visuals, embed them inline, and record the display receipt:
+harness evidence display <feature-slug> AC-4 [target-dir]
+# Record an explicit block when proof genuinely cannot be captured:
+harness evidence block <feature-slug> AC-5 [target-dir] --reason "staging env unreachable"
+# Mechanical completion gate (every declared AC captured/displayed or explicitly blocked):
+harness evidence gate <feature-slug> [target-dir]
 
 # Remove managed files (add --purge to also remove .harness/ owned files)
-bun run src/cli.ts uninstall /path/to/target-repo [--purge]
+harness uninstall [target-dir] [--purge]
 ```
+
+### Updating
+
+```bash
+# 1. Update the harness CLI
+bun update -g llm-eval
+# (Or, if installed via `bun link` from a local clone: cd /path/to/llm-eval && git pull)
+
+# 2. Refresh managed artifacts in each project using the harness
+cd /path/to/target-repo && harness refresh
+```
+
+`harness doctor` warns (`Harness version`) on projects left on an older version.
 
 ### Releasing
 
@@ -61,7 +129,7 @@ Versions are git-derived (`git describe --tags --always --dirty`), so projects c
 installs without any manual bump discipline. To cut a release, run the agentic release script —
 it analyzes commits since the last tag, derives the semver bump from conventional-commit types
 (`feat!`/`BREAKING CHANGE` → major, `feat` → minor, else patch), updates `CHANGELOG.md` and
-`package.json`, commits, and tags. No npm publish: the harness ships by git clone.
+`package.json`, commits, and tags. No npm publish: the harness ships directly from GitHub (`bun add -g github:deleonn/llm-eval` or git clone).
 
 ```bash
 bun run release --dry-run        # preview the plan (bump, version, changelog)
@@ -112,25 +180,6 @@ The harness does not tie you to a single issue tracker or require an MCP server.
 
 - When `interface` is `"mcp"`, the agent uses the tracker's MCP server tools.
 - When `interface` is non-MCP (`"cli"`, `"rest"`, `"http"`, `"graphql"`, etc.), `harness doctor` verifies that `tracker.operations` or `tracker.notes` is present so the agent always receives explicit commands or HTTP instructions.
-
-## Workflow
-
-The lifecycle follows a fixed flow: install once, onboard once, and gate every work session.
-
-```text
-install  →  harness-onboard  →  harness-prework  →  harness-work  →  harness-verify  →  harness-close  →  (optional) harness-audit
-                                       ▲
-                                       └── (on-demand) harness-discovery
-```
-
-1. **Install** (human, once per repo) — Install the harness invisibly into the target repository with `bun run src/cli.ts install /path/to/target-repo`. This creates `.harness/`, the skill symlinks, and the Git exclusions.
-2. **`harness-onboard`** (agent, once) — Initial onboarding: build the glossary, configure the repo's issue tracker (Plane, Linear, Jira, GitHub Issues, etc., via MCP, CLI, or HTTP/REST), create the initial Feature Map, and verify Graphify and deterministic checks. Can be re-run if onboarding context is incomplete.
-3. **`harness-discovery`** (agent, on-demand) — Engineer–agent orientation glue: explore and explain how any platform feature works from a product perspective with Graphify-verified code anchors. If the feature is not yet in the Feature Map, maps it first (with human validation) following `.harness/docs/feature-map-spec.md`. Can optionally demonstrate live UI/flows using the repo's configured `verification` tooling (and record baseline evidence if requested). Read-only on product code; hands off to `harness-prework` when exploration turns into work.
-4. **`harness-prework`** (agent, before any code changes) — Pre-work gate: verify the Feature Map and Graphify are fresh, and capture business rules for new features before implementation starts.
-5. **`harness-work`** (agent, per task) — In-work build loop for features, bugs, and refactors: read the issue from the configured tracker, cross-reference the Feature Map and Graphify, align on what and how, develop with TDD, and capture interim evidence per AC as it lands. Hands off to `harness-verify`; never claims completion.
-6. **`harness-verify`** (agent, per task) — Mechanical proof loop: run the evidence gate **first**, close every failing row (capture, display, or explicit block), run the deterministic checks, and surface the rendered matrix to the human. The only path to a completion claim.
-7. **`harness-close`** (agent, per task) — Session close: commit code with human approval, update the Feature Map, capture final evidence at the final HEAD, and render the delivery recap from `harness doctor` and the evidence manifest.
-8. **`harness-audit`** (agent, optional) — Post-work session audit. Not part of the normal flow: run **only** when the session surfaced broken rules, hacks, or recurring mistakes, and **only with explicit human approval**. Encode those failures into deterministic lint/type/test checks and remove bad copies from the codebase.
 
 ## Skills
 
