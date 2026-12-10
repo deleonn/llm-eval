@@ -248,6 +248,23 @@ export async function runDoctor(
           }`,
   });
 
+  const uiMissing = linkScan.featureUi.filter((f) => f.hasUiEntryPoint && !f.hasVisualAc);
+  checks.push({
+    id: "evidence.ui_criteria",
+    label: "UI criteria coverage",
+    status: uiMissing.length === 0 ? "ok" : strict ? "fail" : "warn",
+    detail:
+      uiMissing.length === 0
+        ? "Every UI-facing feature declares at least one [ui]/[both] acceptance criterion."
+        : `UI-facing features declare no [ui]/[both] AC: ${uiMissing
+            .map((f) => f.file)
+            .join(
+              ", ",
+            )}. Consider adding a visual criterion so the real UI flow can be captured (screenshot/recording) and shown inline — executable-only ACs never prove the UI. This is advisory: \`harness evidence gate\` still passes executable-only ACs.${
+            strict ? " (strict mode: this is a failure)" : ""
+          }`,
+  });
+
   checks.push({
     id: "evidence.links",
     label: "Evidence artifact links",
@@ -255,11 +272,28 @@ export async function runDoctor(
     detail:
       linkScan.missing.length === 0
         ? linkScan.referenced.length > 0
-          ? `All ${linkScan.referenced.length} evidence artifact reference(s) in feature files exist on disk.`
-          : "No evidence artifact references yet in feature files."
+          ? `All ${linkScan.referenced.length} evidence artifact reference(s) in feature/QA files exist on disk.`
+          : "No evidence artifact references yet in feature/QA files."
         : `Phantom evidence — referenced but missing on disk: ${linkScan.missing
             .map((m) => `${m.ref} (in ${m.fromFile})`)
             .join("; ")}. Re-capture with \`harness evidence capture\` or fix the link.`,
+  });
+
+  // Evidence must live inside `.harness/evidence/`. Captures parked in OS temp
+  // (`%TEMP%`, `/tmp`, …) bypass the manifest, are never shown inline, and vanish —
+  // so an agent "intending" to provide proof silently leaves none.
+  checks.push({
+    id: "evidence.location",
+    label: "Evidence location",
+    status: linkScan.external.length === 0 ? "ok" : "fail",
+    detail:
+      linkScan.external.length === 0
+        ? "No evidence artifacts referenced outside .harness/evidence/."
+        : `Evidence referenced from OS temp instead of .harness/evidence/ (never coupled, never shown inline): ${linkScan.external
+            .map((e) => `${e.ref} (in ${e.fromFile})`)
+            .join(
+              "; ",
+            )}. Re-capture through the harness so it lands in .harness/evidence/: \`harness evidence capture <slug> <AC-n|D-n> --attach <file> -- <command>\`, then show it inline and link that path.`,
   });
 
   if (linkScan.featureAcIds.length === 0) {
@@ -402,6 +436,65 @@ export async function runDoctor(
     });
   }
 
+  // 8b. QA coverage: a QA session doc declares `Q-<n>` checks; every declared check
+  //     needs passing evidence at HEAD, and visual checks must be displayed. A clean
+  //     sweep is not "nothing to file" — "all OK" is itself evidence that must be
+  //     captured, shown inline, and receipted.
+  {
+    const gaps: string[] = [];
+    for (const session of linkScan.qaChecks) {
+      const manifest = await readEvidenceManifest(repoRoot, session.slug);
+      const entriesByQ = new Map(manifest?.entries.map((e) => [e.acId, e]) ?? []);
+      for (const { id: qId, evidence } of session.acs) {
+        const entry = entriesByQ.get(qId);
+        if (!entry) {
+          gaps.push(`${session.slug}/${qId} has no captured QA evidence`);
+          continue;
+        }
+        if (entry.status !== "blocked" && entry.exitCode !== 0) {
+          gaps.push(`${session.slug}/${qId} evidence exited ${entry.exitCode}`);
+          continue;
+        }
+        if (requiresVisualEvidence(evidence) && !hasVisualAttachments(entry)) {
+          gaps.push(
+            `${session.slug}/${qId} declared [${evidence}] but evidence is executable-only`,
+          );
+          continue;
+        }
+        if (hasVisualAttachments(entry) && !entry.displayedAt) {
+          gaps.push(`${session.slug}/${qId} visual evidence was never shown inline`);
+          continue;
+        }
+        if (headCommit && entry.headCommit && entry.headCommit !== headCommit) {
+          gaps.push(`${session.slug}/${qId} evidence is stale (captured at ${entry.headCommit})`);
+        }
+      }
+    }
+    const qaChecksCount = linkScan.qaChecks.reduce((n, s) => n + s.acs.length, 0);
+    const undeclaredSessions = linkScan.qaFiles.filter(
+      (f) => !linkScan.qaChecks.some((c) => c.file === f.file),
+    );
+    const status: "ok" | "warn" | "fail" =
+      gaps.length > 0 ? "fail" : undeclaredSessions.length > 0 ? (strict ? "fail" : "warn") : "ok";
+    checks.push({
+      id: "evidence.qa_coverage",
+      label: "QA / coverage evidence",
+      status,
+      detail:
+        gaps.length > 0
+          ? `QA checks without valid evidence: ${gaps.join("; ")}. Capture each passing flow with \`harness evidence capture <slug> Q-<n> --attach <shot> -- <command>\`, show visuals inline, and record receipts — "no defects found" is still evidence.`
+          : undeclaredSessions.length > 0
+            ? `QA session doc(s) declare no Q-<n> checks: ${undeclaredSessions
+                .map((f) => f.file)
+                .join(
+                  ", ",
+                )}. Declare a Q-<n> per visited flow (with [exec]/[ui]/[both]) so a clean sweep has auditable evidence.${strict ? " (strict mode: this is a failure)" : ""}`
+            : qaChecksCount === 0
+              ? "No QA sessions documented yet."
+              : `All ${qaChecksCount} declared QA check(s) have passing, displayed evidence at HEAD (${headCommit ?? "unknown"}).`,
+    });
+  }
+
   // 9. Evidence display: visual evidence (screenshots/recordings) must be rendered
   //    inline in the conversation and acknowledged with `harness evidence display`
   //    before claiming completion. Captured-but-never-shown is a hard failure.
@@ -432,7 +525,7 @@ export async function runDoctor(
         ? visualEntryCount > 0
           ? `All ${visualEntryCount} visual evidence entr(ies) were rendered inline and receipts recorded.`
           : "No visual evidence captured yet."
-        : `Captured but never shown to the human: ${undisplayed.join("; ")}. Inspect each attachment with your native image tool, embed it inline in your reply (![AC-n — file](file:///...)), then run \`harness evidence display <slug> <AC-n>\`.`,
+        : `Captured but never shown to the human: ${undisplayed.join("; ")}. Inspect each attachment with your native image tool, put the snippet printed by \`harness evidence display <slug> <AC-n>\` on its own line in your reply (Orca renders an inline visual page; other clients get a file:/// embed), then record the receipt.`,
   });
 
   const ok = checks.every((c) => c.status !== "fail");

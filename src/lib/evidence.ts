@@ -2,27 +2,62 @@ import { copyFile, mkdir, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getHeadCommit } from "./git.ts";
+import { isOrcaVisualsEnabled, writeOrcaVisualPage } from "./orca.ts";
 import {
   type AcEvidenceType,
   EVIDENCE_REL_DIR,
   type EvidenceEntry,
   type EvidenceManifest,
+  QA_REL_DIR,
   evidenceManifestRelPath,
   isRecord,
 } from "./types.ts";
 
-/** Normalizes a raw acceptance-criterion id to the canonical `AC-<n>` form. */
-function normalizeAcId(raw: string): string {
-  const acMatch = raw
+/**
+ * Normalizes a raw evidence id to one of:
+ * - `AC-<n>` — acceptance criterion (Feature Map),
+ * - `Q-<n>` — QA check that passed (passing coverage proof),
+ * - `D-<n>` — QA defect finding.
+ */
+function normalizeEvidenceId(raw: string): string {
+  const match = raw
     .trim()
     .toUpperCase()
-    .match(/^AC-(\d+)$/);
-  if (!acMatch) {
+    .match(/^(AC|Q|D)-(\d+)$/);
+  if (!match) {
     throw new Error(
-      `Invalid acceptance-criterion id "${raw}": expected the form AC-<n> (e.g. AC-2).`,
+      `Invalid evidence id "${raw}": expected AC-<n> (acceptance criterion), Q-<n> (QA check), or D-<n> (QA defect).`,
     );
   }
-  return `AC-${acMatch[1]}`;
+  return `${match[1]}-${match[2]}`;
+}
+
+/** True when an evidence id belongs to a QA session (`Q-<n>` check or `D-<n>` defect). */
+function isQaEvidenceId(id: string): boolean {
+  return id.startsWith("Q-") || id.startsWith("D-");
+}
+
+/** True when an evidence id refers to a QA defect finding (vs a passing QA check). */
+function isDefectId(id: string): boolean {
+  return id.startsWith("D-");
+}
+
+/**
+ * Returns the markdown document that couples an evidence id to documented
+ * behavior: the Feature Map entry for `AC-<n>`, or the QA session doc for `Q-<n>`/
+ * `D-<n>`. Keeps evidence anchored to written scope instead of free-floating captures.
+ */
+async function resolveEvidenceSource(repoRoot: string, slug: string, id: string): Promise<string> {
+  const rel = isQaEvidenceId(id) ? `${QA_REL_DIR}/${slug}.md` : `.harness/features/${slug}.md`;
+  const abs = path.join(repoRoot, rel);
+  if (!(await Bun.file(abs).exists())) {
+    throw new Error(
+      isQaEvidenceId(id)
+        ? `Missing ${rel} — QA evidence must be coupled to a QA session doc. Run harness-qa to create it first.`
+        : `Missing ${rel} — evidence must be coupled to a Feature Map entry.`,
+    );
+  }
+  return abs;
 }
 
 /** Extensions treated as evidence artifacts when scanning feature files for phantom links. */
@@ -31,6 +66,17 @@ const EVIDENCE_EXT_RE = String.raw`(?:png|jpe?g|webp|gif|webm|mp4|mov|log|txt)`;
 /** Matches repo-relative or relative references that point at an evidence artifact. */
 const EVIDENCE_REF_RE = new RegExp(
   String.raw`(?:[\w.@-]+/)*evidence/[\w.@/-]+\.` + EVIDENCE_EXT_RE,
+  "gi",
+);
+
+/**
+ * Matches evidence artifacts referenced from an OS temp location (`%TEMP%`,
+ * `$TMPDIR`, `/tmp/`, `\Temp\`) instead of `.harness/evidence/`. Such captures
+ * bypass the manifest, are never shown inline, and vanish with the temp dir —
+ * `harness doctor` fails them and points back to `harness evidence capture`.
+ */
+const TEMP_EVIDENCE_REF_RE = new RegExp(
+  String.raw`(?:%TEMP%|\$TMPDIR|\$env:TEMP|\/tmp\/|\\Temp\\)[^\s"')<>]*?\.` + EVIDENCE_EXT_RE,
   "gi",
 );
 
@@ -59,6 +105,10 @@ export function isVisualEvidencePath(artifactPath: string): boolean {
  * never break Markdown parsing. Images use `![alt](file://...)`; videos use a
  * clickable `[alt](file://...)` link because Markdown image syntax does not
  * render video containers.
+ *
+ * Markdown is only the fallback: Orca does not render these inline. Prefer
+ * `formatVisualEvidenceEmbeds`, which emits an Orca `::orca-visual` page when the
+ * session supports it.
  */
 export function formatVisualEvidenceEmbed(
   repoRoot: string,
@@ -72,6 +122,63 @@ export function formatVisualEvidenceEmbed(
   const safeName = path.basename(artifactPath).replace(/[[\]]/g, "");
   const label = `${acId} — ${safeName}`;
   return isImageEvidencePath(artifactPath) ? `![${label}](${fileUrl})` : `[${label}](${fileUrl})`;
+}
+
+export interface VisualEvidenceEmbedsOptions {
+  repoRoot: string;
+  /** Acceptance-criterion id, used in captions and the Orca page title. */
+  acId: string;
+  /** Repo-relative or absolute artifact paths (images and/or recordings). */
+  artifactPaths: string[];
+  /** Feature slug, used in the Orca page filename/title. */
+  slug?: string;
+  /** Force legacy Markdown output even inside an Orca session (e.g. tests). */
+  forceMarkdown?: boolean;
+}
+
+/** Resolves a repo-relative or absolute artifact path to an absolute path. */
+function resolveArtifactPath(repoRoot: string, artifactPath: string): string {
+  return path.isAbsolute(artifactPath) ? artifactPath : path.resolve(repoRoot, artifactPath);
+}
+
+/**
+ * Formats ready-to-paste snippets that show visual evidence inline in the
+ * assistant's reply.
+ *
+ * - Inside an Orca chat (`ORCA_CHAT_SCRATCH_DIR` set) with at least one image,
+ *   writes a self-contained HTML page into the scratch dir and returns the
+ *   `::orca-visual{file="..." title="..."}` directive Orca renders inline. This
+ *   is required because Orca does not render Markdown `file://` images.
+ * - Otherwise (other clients, or recordings only) falls back to Markdown
+ *   `![AC-n — file](file:///...)` image embeds and `[AC-n — file](file:///...)`
+ *   links for videos.
+ */
+export async function formatVisualEvidenceEmbeds(
+  options: VisualEvidenceEmbedsOptions,
+): Promise<string[]> {
+  const { repoRoot, acId, artifactPaths, slug } = options;
+  const visuals = artifactPaths.filter((p) => isVisualEvidencePath(p));
+  if (visuals.length === 0) return [];
+
+  if (!options.forceMarkdown && isOrcaVisualsEnabled()) {
+    const images = visuals.filter((p) => isImageEvidencePath(p));
+    const videos = visuals.filter((p) => !isImageEvidencePath(p));
+    if (images.length > 0) {
+      const directive = await writeOrcaVisualPage({
+        title: `${acId} evidence${slug ? ` — ${slug}` : ""}`,
+        slug,
+        acId,
+        images: images.map((p) => ({
+          absPath: resolveArtifactPath(repoRoot, p),
+          caption: `${acId} — ${path.basename(p)}`,
+        })),
+        videos: videos.map((p) => resolveArtifactPath(repoRoot, p)),
+      });
+      if (directive) return [directive];
+    }
+  }
+
+  return visuals.map((p) => formatVisualEvidenceEmbed(repoRoot, acId, p));
 }
 
 /** True when an evidence entry carries at least one visual (image/video) attachment. */
@@ -100,15 +207,16 @@ export interface AcDeclaration {
 }
 
 /**
- * Parses AC declarations from feature-file markdown. An optional type marker may
- * follow the id (`AC-2 [ui]`, `AC-3 `[exec]``, `AC-4 [both]`, case-insensitive,
- * backticks optional). Duplicate ids collapse to the first declaration that
- * carries a type marker.
+ * Parses `AC-<n>`/`Q-<n>` declarations with optional evidence type markers from
+ * markdown. A marker may follow the id (`[ui]`, `` `[exec]` ``, `[both]`,
+ * case-insensitive, backticks optional). Duplicate ids collapse to the first
+ * declaration that carries a type marker.
  */
-export function extractAcDeclarations(content: string): AcDeclaration[] {
+function extractDeclarations(content: string, prefix: "AC" | "Q"): AcDeclaration[] {
+  const re = new RegExp(`\\b${prefix}-(\\d+)\\b(?:\\s*\`?\\[(exec|ui|both)\`?\`?)?`, "gi");
   const byId = new Map<string, AcDeclaration>();
-  for (const match of content.matchAll(/\bAC-(\d+)\b(?:\s*`?\[(exec|ui|both)\]`?)?/gi)) {
-    const id = `AC-${match[1]}`;
+  for (const match of content.matchAll(re)) {
+    const id = `${prefix}-${match[1]}`;
     const rawType = match[2]?.toLowerCase();
     const evidence: AcEvidenceType | null =
       rawType === "exec" || rawType === "ui" || rawType === "both" ? rawType : null;
@@ -117,7 +225,19 @@ export function extractAcDeclarations(content: string): AcDeclaration[] {
       byId.set(id, { id, evidence });
     }
   }
-  return [...byId.values()].sort((a, b) => Number(a.id.slice(3)) - Number(b.id.slice(3)));
+  return [...byId.values()].sort(
+    (a, b) => Number(a.id.slice(prefix.length + 1)) - Number(b.id.slice(prefix.length + 1)),
+  );
+}
+
+/** Parses AC declarations (`AC-<n> [exec|ui|both]`) from a feature file. */
+export function extractAcDeclarations(content: string): AcDeclaration[] {
+  return extractDeclarations(content, "AC");
+}
+
+/** Parses QA check declarations (`Q-<n> [exec|ui|both]`) from a QA session doc. */
+export function extractQaDeclarations(content: string): AcDeclaration[] {
+  return extractDeclarations(content, "Q");
 }
 
 /** True when the declared evidence type requires a visual (image/video) artifact. */
@@ -125,54 +245,108 @@ export function requiresVisualEvidence(declared: AcEvidenceType | null): boolean
   return declared === "ui" || declared === "both";
 }
 
+/** True when a feature file documents a UI entry point (`- UI: /route`, `- UI: ...`). */
+export function featureHasUiEntryPoint(content: string): boolean {
+  return /^[ \t]*[-*][ \t]*UI[ \t]*:/im.test(content);
+}
+
+/** True when any declared criterion/check requires visual proof. */
+export function hasVisualDeclaration(declarations: AcDeclaration[]): boolean {
+  return declarations.some((d) => d.evidence === "ui" || d.evidence === "both");
+}
+
 export interface EvidenceLinkScan {
-  /** Repo-relative evidence paths referenced by feature files. */
+  /** Repo-relative evidence paths referenced by feature/QA files. */
   referenced: Array<{ fromFile: string; ref: string }>;
   /** Subset of referenced paths that do not exist on disk (phantom evidence). */
   missing: Array<{ fromFile: string; ref: string }>;
+  /**
+   * Evidence-like artifacts referenced from OS temp (`%TEMP%`, `/tmp/`, …) instead
+   * of `.harness/evidence/`. These bypass the manifest and can never be shown inline.
+   */
+  external: Array<{ fromFile: string; ref: string }>;
   /** Acceptance-criterion ids declared per feature file. */
   featureAcIds: Array<{ file: string; slug: string; acIds: string[] }>;
   /** AC declarations (id + declared evidence type) per feature file. */
   featureAcs: Array<{ file: string; slug: string; acs: AcDeclaration[] }>;
   /** Every feature file scanned (including ones that declare no AC ids). */
   featureFiles: Array<{ file: string; slug: string }>;
+  /** UI-entry-point vs visual-criterion coverage per feature file. */
+  featureUi: Array<{
+    file: string;
+    slug: string;
+    hasUiEntryPoint: boolean;
+    hasVisualAc: boolean;
+  }>;
+  /** QA check declarations (`Q-<n>`) per QA session doc. */
+  qaChecks: Array<{ file: string; slug: string; acs: AcDeclaration[] }>;
+  /** Every QA session doc scanned (including ones that declare no checks). */
+  qaFiles: Array<{ file: string; slug: string }>;
 }
 
 /**
- * Scans feature markdown files for evidence artifact references and verifies each
- * one exists on disk. Catches "phantom evidence": summaries or feature entries that
- * link artifacts the agent never actually produced.
+ * Scans feature and QA markdown files for evidence artifact references, verifies
+ * each exists on disk, and flags references pointing at OS temp. Catches "phantom
+ * evidence" (linked artifacts the agent never produced) and evidence that escaped
+ * the harness into `%TEMP%`/`/tmp` (so it is never coupled or shown inline).
  */
 export async function scanEvidenceLinks(
   repoRoot: string,
   featureDirAbs: string,
 ): Promise<EvidenceLinkScan> {
   const referenced: EvidenceLinkScan["referenced"] = [];
+  const external: EvidenceLinkScan["external"] = [];
   const featureAcIds: EvidenceLinkScan["featureAcIds"] = [];
   const featureAcs: EvidenceLinkScan["featureAcs"] = [];
   const featureFiles: EvidenceLinkScan["featureFiles"] = [];
-  const files = await readdir(featureDirAbs, { withFileTypes: true }).catch(() => []);
-  for (const file of files) {
-    if (!file.isFile() || !file.name.endsWith(".md") || file.name === "INDEX.md") continue;
-    const absPath = path.join(featureDirAbs, file.name);
-    const content = await Bun.file(absPath).text();
-    const slug = file.name.replace(/\.md$/, "");
-    featureFiles.push({ file: `.harness/features/${file.name}`, slug });
-    for (const match of content.matchAll(EVIDENCE_REF_RE)) {
-      referenced.push({ fromFile: `.harness/features/${file.name}`, ref: match[0] });
-    }
-    const acIds = extractAcIds(content);
-    if (acIds.length > 0) {
-      featureAcIds.push({
-        file: `.harness/features/${file.name}`,
-        slug,
-        acIds,
-      });
-      featureAcs.push({
-        file: `.harness/features/${file.name}`,
-        slug,
-        acs: extractAcDeclarations(content),
-      });
+  const featureUi: EvidenceLinkScan["featureUi"] = [];
+  const qaChecks: EvidenceLinkScan["qaChecks"] = [];
+  const qaFiles: EvidenceLinkScan["qaFiles"] = [];
+
+  const scanDirs: Array<{ abs: string; rel: string; collectFeatures: boolean }> = [
+    { abs: featureDirAbs, rel: ".harness/features", collectFeatures: true },
+    { abs: path.join(repoRoot, QA_REL_DIR), rel: QA_REL_DIR, collectFeatures: false },
+  ];
+
+  for (const dir of scanDirs) {
+    const files = await readdir(dir.abs, { withFileTypes: true }).catch(() => []);
+    for (const file of files) {
+      if (!file.isFile() || !file.name.endsWith(".md") || file.name === "INDEX.md") continue;
+      const absPath = path.join(dir.abs, file.name);
+      const content = await Bun.file(absPath).text();
+      const slug = file.name.replace(/\.md$/, "");
+      const fromFile = `${dir.rel}/${file.name}`;
+      if (dir.collectFeatures) {
+        featureFiles.push({ file: fromFile, slug });
+        const acDecls = extractAcDeclarations(content);
+        featureUi.push({
+          file: fromFile,
+          slug,
+          hasUiEntryPoint: featureHasUiEntryPoint(content),
+          hasVisualAc: hasVisualDeclaration(acDecls),
+        });
+        const acIds = extractAcIds(content);
+        if (acIds.length > 0) {
+          featureAcIds.push({ file: fromFile, slug, acIds });
+          featureAcs.push({
+            file: fromFile,
+            slug,
+            acs: acDecls,
+          });
+        }
+      } else {
+        qaFiles.push({ file: fromFile, slug });
+        const qaDecls = extractQaDeclarations(content);
+        if (qaDecls.length > 0) {
+          qaChecks.push({ file: fromFile, slug, acs: qaDecls });
+        }
+      }
+      for (const match of content.matchAll(EVIDENCE_REF_RE)) {
+        referenced.push({ fromFile, ref: match[0] });
+      }
+      for (const match of content.matchAll(TEMP_EVIDENCE_REF_RE)) {
+        external.push({ fromFile, ref: match[0] });
+      }
     }
   }
 
@@ -182,8 +356,9 @@ export async function scanEvidenceLinks(
     if (item.ref.startsWith(".harness/")) {
       candidates.push(path.join(repoRoot, item.ref));
     } else {
-      // Relative links resolve from the feature file's directory; also try repo root.
-      candidates.push(path.resolve(featureDirAbs, item.ref));
+      // Relative links resolve from the referencing file's directory; also try repo root.
+      const fromDirAbs = path.dirname(path.join(repoRoot, item.fromFile));
+      candidates.push(path.resolve(fromDirAbs, item.ref));
       candidates.push(path.join(repoRoot, ".harness", item.ref.replace(/^(\.\.\/)+/, "")));
     }
     let exists = false;
@@ -196,7 +371,17 @@ export async function scanEvidenceLinks(
     if (!exists) missing.push(item);
   }
 
-  return { referenced, missing, featureAcIds, featureAcs, featureFiles };
+  return {
+    referenced,
+    missing,
+    external,
+    featureAcIds,
+    featureAcs,
+    featureFiles,
+    featureUi,
+    qaChecks,
+    qaFiles,
+  };
 }
 
 export async function readEvidenceManifest(
@@ -260,26 +445,28 @@ export async function captureEvidence(
   options: EvidenceCaptureOptions,
 ): Promise<EvidenceCaptureResult> {
   const { repoRoot, slug, command } = options;
-  const acId = normalizeAcId(options.acId);
+  const acId = normalizeEvidenceId(options.acId);
+  const defect = isDefectId(acId);
 
-  const featureAbs = path.join(repoRoot, ".harness", "features", `${slug}.md`);
-  if (!(await Bun.file(featureAbs).exists())) {
-    throw new Error(
-      `Missing .harness/features/${slug}.md — evidence must be coupled to a Feature Map entry.`,
-    );
-  }
+  const sourceAbs = await resolveEvidenceSource(repoRoot, slug, acId);
 
-  // Evidence-type coupling: an AC declared [ui] or [both] cannot be proved by an
-  // executable-only capture. The declaration lives in the feature file; the capture
-  // tool enforces it mechanically instead of trusting the agent's narration.
-  const featureContent = await Bun.file(featureAbs).text();
-  const declaration = extractAcDeclarations(featureContent).find((d) => d.id === acId);
-  const requiresVisual = requiresVisualEvidence(declaration?.evidence ?? null);
+  // Evidence-type coupling: a criterion declared [ui] or [both] cannot be proved by
+  // an executable-only capture. The declaration lives in the feature file (AC-<n>) or
+  // QA session doc (Q-<n>); the capture tool enforces it mechanically instead of
+  // trusting the agent's narration. QA defects (`D-<n>`) carry no declared type.
   const visualAttachments = (options.attachments ?? []).filter((a) => isVisualEvidencePath(a));
-  if (requiresVisual && visualAttachments.length === 0) {
-    throw new Error(
-      `${acId} of '${slug}' is declared [${declaration?.evidence}] in the feature file: visual evidence is required. Attach the screenshot/recording the verification produced with --attach <file> (repeatable). Executable-only captures are not proof for UI criteria.`,
-    );
+  if (!defect) {
+    const sourceContent = await Bun.file(sourceAbs).text();
+    const declarations = isQaEvidenceId(acId)
+      ? extractQaDeclarations(sourceContent)
+      : extractAcDeclarations(sourceContent);
+    const declaration = declarations.find((d) => d.id === acId);
+    const requiresVisual = requiresVisualEvidence(declaration?.evidence ?? null);
+    if (requiresVisual && visualAttachments.length === 0) {
+      throw new Error(
+        `${acId} of '${slug}' is declared [${declaration?.evidence}]: visual evidence is required. Attach the screenshot/recording the verification produced with --attach <file> (repeatable). Executable-only captures are not proof for UI checks.`,
+      );
+    }
   }
 
   // Fail fast on a missing verification script *before* executing the command, so a
@@ -411,7 +598,7 @@ export interface EvidenceBlockResult {
  */
 export async function blockEvidence(options: EvidenceBlockOptions): Promise<EvidenceBlockResult> {
   const { repoRoot, slug } = options;
-  const acId = normalizeAcId(options.acId);
+  const acId = normalizeEvidenceId(options.acId);
   const reason = options.reason.trim();
   if (reason === "") {
     throw new Error(
@@ -419,12 +606,7 @@ export async function blockEvidence(options: EvidenceBlockOptions): Promise<Evid
     );
   }
 
-  const featureAbs = path.join(repoRoot, ".harness", "features", `${slug}.md`);
-  if (!(await Bun.file(featureAbs).exists())) {
-    throw new Error(
-      `Missing .harness/features/${slug}.md — evidence must be coupled to a Feature Map entry.`,
-    );
-  }
+  await resolveEvidenceSource(repoRoot, slug, acId);
 
   const headCommit = await getHeadCommit(repoRoot);
   const blockedAt = new Date().toISOString();
@@ -488,7 +670,7 @@ export async function markEvidenceDisplayed(options: {
   acId: string;
 }): Promise<EvidenceDisplayResult> {
   const { repoRoot, slug } = options;
-  const acId = normalizeAcId(options.acId);
+  const acId = normalizeEvidenceId(options.acId);
 
   const manifest = await readEvidenceManifest(repoRoot, slug);
   if (!manifest) {

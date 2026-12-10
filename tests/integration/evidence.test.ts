@@ -250,6 +250,50 @@ describe("evidence capture and coupling", () => {
     }
   });
 
+  test("QA defect evidence (D-<n>) is coupled to a QA session doc and requires a display receipt", async () => {
+    const repo = await createTempGitRepo("harness-qa-defect-");
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      const repoRoot = await resolveGitRoot(repo);
+      await Bun.write(path.join(repo, "bug.png"), "fake-png");
+
+      // Defect capture without a QA session doc is rejected.
+      await expect(
+        captureEvidence({ repoRoot, slug: "qa-2026-12-09", acId: "D-1", command: "echo x" }),
+      ).rejects.toThrow(/\.harness\/qa/);
+
+      // Unknown id shapes are rejected with a clear message.
+      await expect(
+        captureEvidence({ repoRoot, slug: "qa-2026-12-09", acId: "X-1", command: "echo x" }),
+      ).rejects.toThrow(/Invalid evidence id/);
+
+      await Bun.write(
+        path.join(repo, ".harness", "qa", "qa-2026-12-09.md"),
+        "# QA sweep\n\n- D-1: login button overflows on mobile\n",
+      );
+      const captured = await captureEvidence({
+        repoRoot,
+        slug: "qa-2026-12-09",
+        acId: "d-1",
+        command: "echo repro",
+        attachments: ["bug.png"],
+      });
+      expect(captured.ok).toBe(true);
+      expect(captured.entry.acId).toBe("D-1");
+      expect(captured.entry.logPath).toBe(".harness/evidence/qa-2026-12-09/D-1.log");
+      expect(hasVisualAttachments(captured.entry)).toBe(true);
+
+      // Visual defect evidence still follows "show, don't file".
+      const before = await runDoctor(repo);
+      expect(before.checks.find((c) => c.id === "evidence.display")?.status).toBe("fail");
+      await markEvidenceDisplayed({ repoRoot, slug: "qa-2026-12-09", acId: "D-1" });
+      const after = await runDoctor(repo);
+      expect(after.checks.find((c) => c.id === "evidence.display")?.status).toBe("ok");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
   test("evidence block records an explicit gap with reason; doctor keeps it visible", async () => {
     const repo = await createTempGitRepo("harness-evidence-block-");
     try {
@@ -600,6 +644,137 @@ describe("evidence type coupling ([exec]/[ui]/[both])", () => {
     }
   });
 
+  test("QA passing checks (Q-<n>) require captured, displayed evidence even with no defects", async () => {
+    const repo = await createTempGitRepo("harness-qa-checks-");
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      const repoRoot = await resolveGitRoot(repo);
+      await Bun.write(
+        path.join(repo, ".harness", "qa", "qa-run.md"),
+        "# QA run\n\n- Q-1 [ui]: board loads\n- Q-2 [exec]: API health\n",
+      );
+      await Bun.write(path.join(repo, "ok.png"), "fake-png");
+
+      // Q-1 is [ui]: executable-only capture is rejected.
+      await expect(
+        captureEvidence({ repoRoot, slug: "qa-run", acId: "Q-1", command: "echo ok" }),
+      ).rejects.toThrow(/visual evidence is required/);
+
+      // Nothing captured yet -> coverage fails (a clean sweep still needs evidence).
+      const missing = await runDoctor(repo);
+      const missingCheck = missing.checks.find((c) => c.id === "evidence.qa_coverage");
+      expect(missingCheck?.status).toBe("fail");
+      expect(missingCheck?.detail).toContain("Q-1");
+
+      await captureEvidence({ repoRoot, slug: "qa-run", acId: "Q-2", command: "echo health" });
+      await captureEvidence({
+        repoRoot,
+        slug: "qa-run",
+        acId: "Q-1",
+        command: "echo ok",
+        attachments: ["ok.png"],
+      });
+
+      // Visual Q evidence must be shown inline (receipt) too.
+      const undisplayed = await runDoctor(repo);
+      const undisplayedCheck = undisplayed.checks.find((c) => c.id === "evidence.qa_coverage");
+      expect(undisplayedCheck?.status).toBe("fail");
+      expect(undisplayedCheck?.detail).toContain("never shown inline");
+
+      await markEvidenceDisplayed({ repoRoot, slug: "qa-run", acId: "Q-1" });
+      const clean = await runDoctor(repo);
+      expect(clean.checks.find((c) => c.id === "evidence.qa_coverage")?.status).toBe("ok");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("screenshots attached to an [exec] AC still require an inline display receipt", async () => {
+    const repo = await createTempGitRepo("harness-exec-visual-");
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      await writeFeatureFile(repo, "products", "# Products\n\n- [ ] AC-1 [exec]: create product\n");
+      const repoRoot = await resolveGitRoot(repo);
+      await Bun.write(path.join(repo, "shot.png"), "fake-png");
+
+      const captured = await captureEvidence({
+        repoRoot,
+        slug: "products",
+        acId: "AC-1",
+        command: "echo ok",
+        attachments: ["shot.png"],
+      });
+      expect(captured.ok).toBe(true);
+      expect(hasVisualAttachments(captured.entry)).toBe(true);
+
+      const before = await runDoctor(repo);
+      expect(before.checks.find((c) => c.id === "evidence.display")?.status).toBe("fail");
+
+      await markEvidenceDisplayed({ repoRoot, slug: "products", acId: "AC-1" });
+      const after = await runDoctor(repo);
+      expect(after.checks.find((c) => c.id === "evidence.display")?.status).toBe("ok");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("UI-facing features without a visual AC are surfaced by doctor (advisory, gate unaffected)", async () => {
+    const repo = await createTempGitRepo("harness-ui-criterion-");
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      await writeFeatureFile(
+        repo,
+        "projects",
+        "# Projects\n\n## Entry Points & Reachability\n- UI: `/projects`.\n\n## Verification Criteria & Evidence\n- [ ] AC-1 [exec]: API creates project\n",
+      );
+      const repoRoot = await resolveGitRoot(repo);
+
+      // The gate only evaluates declared ACs: a UI-route feature with [exec] ACs
+      // is not blocked (executable-only proof stays valid for those ACs).
+      const gate = await evaluateEvidenceGate(repoRoot, "projects");
+      expect(gate.rows.map((r) => r.acId)).toEqual(["AC-1"]);
+
+      const doctor = await runDoctor(repo);
+      expect(doctor.checks.find((c) => c.id === "evidence.ui_criteria")?.status).toBe("warn");
+      const strictDoctor = await runDoctor(repo, { strict: true });
+      expect(strictDoctor.checks.find((c) => c.id === "evidence.ui_criteria")?.status).toBe("fail");
+
+      // Declaring a visual AC silences the advisory warning.
+      await writeFeatureFile(
+        repo,
+        "projects",
+        "# Projects\n\n## Entry Points & Reachability\n- UI: `/projects`.\n\n## Verification Criteria & Evidence\n- [ ] AC-1 [exec]: API creates project\n- [ ] AC-2 [both]: create project in the UI\n",
+      );
+      const doctorAfter = await runDoctor(repo);
+      expect(doctorAfter.checks.find((c) => c.id === "evidence.ui_criteria")?.status).toBe("ok");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("scanEvidenceLinks flags evidence referenced from OS temp; doctor fails it", async () => {
+    const repo = await createTempGitRepo("harness-temp-evidence-");
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      await Bun.write(
+        path.join(repo, ".harness", "qa", "qa-sweep.md"),
+        "# QA\n\nEvidencia: %TEMP%\\dogfood\\screenshots\\fix-1.png\n",
+      );
+
+      const scan = await scanEvidenceLinks(repo, path.join(repo, ".harness", "features"));
+      expect(scan.external).toHaveLength(1);
+      expect(scan.external[0]?.ref).toContain("fix-1.png");
+      expect(scan.external[0]?.fromFile).toBe(".harness/qa/qa-sweep.md");
+
+      const doctor = await runDoctor(repo);
+      const location = doctor.checks.find((c) => c.id === "evidence.location");
+      expect(location?.status).toBe("fail");
+      expect(location?.detail).toContain("fix-1.png");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
   test("formatVisualEvidenceEmbed formats images as ![...](file:///...) and videos as links, encoding spaces", () => {
     expect(isImageEvidencePath(".harness/evidence/ui/shot.png")).toBe(true);
     expect(isImageEvidencePath(".harness/evidence/ui/shot.JPEG")).toBe(true);
@@ -636,6 +811,8 @@ describe("evidence type coupling ([exec]/[ui]/[both])", () => {
 
   test("CLI capture, gate, and display emit ready-to-paste file:/// embeds even with spaces in repo path", async () => {
     const repo = await createTempGitRepo("harness display space - ");
+    const prevOrca = process.env.ORCA_CHAT_SCRATCH_DIR;
+    process.env.ORCA_CHAT_SCRATCH_DIR = "";
     try {
       await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
       await writeFeatureFile(repo, "ui-brand", "# UI Brand\n\n- [ ] AC-1 [ui]: login renders\n");
@@ -647,6 +824,7 @@ describe("evidence type coupling ([exec]/[ui]/[both])", () => {
       const runCli = (args: string[]) => {
         const proc = Bun.spawnSync(["bun", "run", cliPath, ...args], {
           cwd: repoRoot,
+          env: { ...process.env, ORCA_CHAT_SCRATCH_DIR: "" },
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -672,7 +850,7 @@ describe("evidence type coupling ([exec]/[ui]/[both])", () => {
       ]);
       expect(cap.exitCode).toBe(0);
       expect(cap.stdout).toContain("1. inspect each file with your native image tool:");
-      expect(cap.stdout).toContain("2. embed inline in your reply to the human:");
+      expect(cap.stdout).toContain("2. put this on its own line in your reply to the human:");
       expect(cap.stdout).toContain(
         formatVisualEvidenceEmbed(repoRoot, "AC-1", ".harness/evidence/ui-brand/layout3.png"),
       );
@@ -709,7 +887,70 @@ describe("evidence type coupling ([exec]/[ui]/[both])", () => {
       expect(parsed.embeds[0]).toMatch(/^!\[AC-1 — layout3\.png\]\(file:\/\/\//);
       expect(parsed.embeds[1]).toMatch(/^\[AC-1 — walkthrough\.webm\]\(file:\/\/\//);
     } finally {
+      process.env.ORCA_CHAT_SCRATCH_DIR = prevOrca ?? "";
       await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI emits an Orca ::orca-visual page when ORCA_CHAT_SCRATCH_DIR is set", async () => {
+    const repo = await createTempGitRepo("harness orca visual - ");
+    const scratch = await mkdtemp(path.join(os.tmpdir(), "orca-scratch-"));
+    const prevOrca = process.env.ORCA_CHAT_SCRATCH_DIR;
+    process.env.ORCA_CHAT_SCRATCH_DIR = scratch;
+    try {
+      await runInstall({ targetDir: repo, nonInteractive: true, skipGraphify: true });
+      await writeFeatureFile(repo, "ui-brand", "# UI Brand\n\n- [ ] AC-1 [ui]: login renders\n");
+      const repoRoot = await resolveGitRoot(repo);
+      await Bun.write(path.join(repo, "layout 3.png"), "fake-png");
+
+      const cliPath = path.join(getHarnessToolRoot(), "src", "cli.ts");
+      const runCli = (args: string[]) => {
+        const proc = Bun.spawnSync(["bun", "run", cliPath, ...args], {
+          cwd: repoRoot,
+          env: { ...process.env, ORCA_CHAT_SCRATCH_DIR: scratch },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        return {
+          exitCode: proc.exitCode,
+          stdout: proc.stdout.toString(),
+          stderr: proc.stderr.toString(),
+        };
+      };
+
+      const cap = runCli([
+        "evidence",
+        "capture",
+        "ui-brand",
+        "AC-1",
+        "--attach",
+        "layout 3.png",
+        "--",
+        "echo",
+        "captured",
+      ]);
+      expect(cap.exitCode).toBe(0);
+      expect(cap.stdout).toContain("::orca-visual{file=");
+
+      const pageName = cap.stdout.match(/::orca-visual\{file="([^"]+)"/)?.[1];
+      expect(pageName).toBeDefined();
+      const pageAbs = path.join(scratch, pageName as string);
+      expect(await Bun.file(pageAbs).exists()).toBe(true);
+      const html = await Bun.file(pageAbs).text();
+      expect(html).toContain("<img");
+      expect(html).toContain("layout%203.png");
+      expect(html).not.toContain("data:image");
+
+      // The gate points at the Orca directive, not a Markdown embed.
+      const gateBefore = await evaluateEvidenceGate(repoRoot, "ui-brand");
+      expect(gateBefore.ok).toBe(false);
+      expect(gateBefore.rows[0]?.state).toBe("undisplayed");
+      expect(gateBefore.rows[0]?.detail).toContain("::orca-visual{file=");
+      expect(gateBefore.rows[0]?.detail).not.toContain("![AC-1");
+    } finally {
+      process.env.ORCA_CHAT_SCRATCH_DIR = prevOrca ?? "";
+      await rm(repo, { recursive: true, force: true });
+      await rm(scratch, { recursive: true, force: true });
     }
   });
 });
