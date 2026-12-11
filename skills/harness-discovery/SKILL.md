@@ -1,11 +1,13 @@
 ---
 name: harness-discovery
-description: Explore and explain how any platform feature works from a product perspective with verified code anchors—combining the Feature Map and Graphify, and mapping unmapped features first under harness Feature Map rules.
+description: Explore and explain how any platform feature works from a product perspective with Graphify-verified code anchors—combining the Feature Map and Graphify, mapping unmapped features first, and closing every session by updating the durable Feature Map and eval/evidence artifacts under human confirmation.
 ---
 
 # Harness Discovery (Feature & Code Orientation)
 
 The bridge between engineer and agent for understanding how any feature works in the platform: **product behavior first, backed by Graphify-verified code references**.
+
+The **deliverable is a product narrative** a product manager could give a newcomer; **Graphify + targeted source reads are the technical engine behind it** (orientation, drift detection, anchor verification). Every product claim traces to a verified code anchor — the engineer gets the product story **and** knows exactly which files/symbols back it.
 
 Discovery is **read-only on product code**—it never edits production or test code and never claims work is verified or complete. The only files it may create or update (always with human confirmation) are `.harness/features/<slug>.md`, `.harness/features/INDEX.md`, optionally new domain terms in `.harness/config.json` (`glossary`), and—only if the engineer explicitly asks for a baseline capture—tool-written entries under `.harness/evidence/<slug>/`.
 
@@ -45,13 +47,14 @@ Discovery is **read-only on product code**—it never edits production or test c
           - Once confirmed, write `.harness/features/<slug>.md` and register it in `.harness/features/INDEX.md` (`Active` for live behavior, `Draft` if rules are still open). If new domain terms surfaced, offer to add them to `glossary` in `.harness/config.json` and run `harness refresh`.
 
 3. **Deliver a product-first walkthrough with verified code anchors**
-   - Explain the feature from **product behavior down to code**, never as a raw file dump:
-     1. **Product summary:** What the feature does, who uses it, and how it fits into the platform (in glossary terms).
-     2. **User journey & entry points:** How a user or caller reaches it (routes, screens, API/CLI), required auth/state, happy path, and key states or transitions.
-     3. **Business rules, invariants & edge cases:** Rules that always hold, failure/rejection paths, and explicit non-goals or caveats.
-     4. **Code orientation (verified anchors):** Concise table or flow tracing the Graphify-verified files and symbols (`file` / `symbol` → role in the feature), plus key upstream/downstream dependencies or blast radius (`graphify affected` / `path`) so the engineer knows exactly where to open the editor.
-     5. **Verification & evidence status:** Declared `AC-<n>` criteria and their `[exec]`/`[ui]`/`[both]` proof paths, noting whether fresh evidence exists in `.harness/evidence/<slug>/manifest.json` or is not yet captured (never claim "verified" from code existence alone).
-     6. **Drift or ambiguities (if any):** Gaps between Feature Map, project docs, and live code.
+   - The primary deliverable is a **product narrative**: tell the feature the way a PM would to a newcomer — what it is, who uses it, why it exists, how the pieces fit, one concrete worked example. The narrative is product-level, but **every claim pairs with a Graphify-verified code anchor** — never present product behavior that isn't grounded in code. Explain from product behavior down to code, never as a raw file dump; the product story is the spine, the anchors are its backing evidence:
+     1. **What it is, who uses it, why it exists:** Plain domain-language framing (in glossary terms) — the user problem it solves, where it sits in the domain hierarchy, and how it relates to neighboring features.
+     2. **User journey, entry points & flow:** How a user or caller reaches it (routes, screens, API/CLI), required auth/state, happy path, and key states or transitions — plus the flow of money/data through the feature end to end, naming each piece in glossary terms.
+     3. **Business rules, invariants & edge cases:** Rules that always hold, failure/rejection paths, and explicit non-goals or caveats — each grounded in the code that enforces it.
+     4. **Concrete worked example:** One end-to-end example with realistic-looking numbers (an actual amount, a real state transition) that ties every abstract piece together — from entry point through rules to outcome — with each step citing its anchor.
+     5. **Code orientation (verified anchors):** Concise table or flow tracing the Graphify-verified files and symbols (`file` / `symbol` → role in the product story), plus key upstream/downstream dependencies or blast radius (`graphify affected` / `path`) so the engineer knows exactly where to open the editor.
+     6. **Verification & evidence status:** Declared `AC-<n>` criteria and their `[exec]`/`[ui]`/`[both]` proof paths, noting whether fresh evidence exists in `.harness/evidence/<slug>/manifest.json` or is not yet captured (never claim "verified" from code existence alone).
+     7. **Drift or ambiguities (if any):** Gaps between Feature Map, project docs, and live code.
 
 4. **Show the feature live via configured `verification` tooling (opt-in)**
    - Run this step **only when the engineer asks to see the feature in action** (or accepts an explicit offer)—never run live browsers or servers by default during a quick orientation.
@@ -63,13 +66,18 @@ Discovery is **read-only on product code**—it never edits production or test c
    - Discovery only demonstrates **current behavior as-is**—never run the completion gate or emit a completion verdict (that belongs exclusively to `harness-verify`).
 
 5. **Guide interactive exploration**
-   - End with 2–3 concrete, graph-grounded next directions so the engineer can steer the session:
+   - Offer 2–3 concrete, graph-grounded next directions so the engineer can steer the session:
      - See the feature live (capture screenshots/output of the current screen or flow using the repo's configured `verification` tooling).
      - Trace a specific rule, branch, or integration deeper (`graphify explain` / `path` + targeted file read).
      - Inspect blast radius and neighboring features (`graphify affected`) before scoping a change.
      - Check related historical context or open tickets in the configured issue tracker (per **Issue Tracker Access** in `AGENTS.md`, if configured and helpful).
-     - Refine `.harness/features/<slug>.md` if the walkthrough exposed outdated rules or missing edge cases.
 
-6. **Hand off cleanly if exploration becomes work**
+6. **Close the session by updating the durable artifacts**
+   - This is the point of discovery, not optional polish: the product explanation must not stay ephemeral in chat. Every discovery session ends by landing what was learned into the harness:
+     - **Feature Map:** Draft or update `.harness/features/<slug>.md` per `.harness/docs/feature-map-spec.md` (rules, anchors, non-goals surfaced by the walkthrough) and register/refresh it in `.harness/features/INDEX.md` (`Active` or `Draft`); offer new domain terms for `glossary` in `.harness/config.json`.
+     - **Eval/evidence:** Ensure every acceptance criterion is declared with a stable `AC-<n>` id and `[exec]`/`[ui]`/`[both]` type, and report each one's evidence status honestly from `.harness/evidence/<slug>/manifest.json` (captured / blocked / pending). Capture only via `harness evidence capture` when the engineer explicitly asks (step 4) — never invent or link phantom evidence.
+   - Writes still happen **only with human confirmation**: share the draft Feature Map delta and the evidence status, get approval, then write. Propose a diff rather than silently rewriting stale prose.
+
+7. **Hand off cleanly if exploration becomes work**
    - Discovery never crosses into editing production code. If the engineer decides to build, fix, or refactor based on what was found, hand off to **`harness-prework`** (to lock down changed rules and AC evidence types) → **`harness-work`**.
    - Keep the harness invisible: confirm `git status` shows zero harness artifacts.
