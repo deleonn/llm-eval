@@ -2,6 +2,19 @@
 
 All notable changes to the harness tool. Versions are git-derived (`git describe`); see tags.
 
+## v0.6.0 — 2026-12-11
+
+### Features
+
+- reframe discovery around product narrative with durable artifact close-out
+
+### Other
+
+- Merge pull request #10 from deleonn/feat/discovery-product-narrative
+- docs: clarify CLI install, onboarding, and workflow steps in README
+
+All notable changes to the harness tool. Versions are git-derived (`git describe`); see tags.
+
 ## v0.5.0 — 2026-12-10
 
 ### Features
